@@ -1262,7 +1262,7 @@ const server = createServer(async (request, response) => {
   }
 })
 
-server.listen(port, '127.0.0.1', () => {
+server.listen(port, '0.0.0.0', () => {
   console.log(`ProjectMentor LLM backend listening on http://localhost:${port}`)
   console.log(`Provider: ${apiKey ? `${model} at ${baseUrl}` : 'not configured (set LLM_API_KEY)'}`)
   console.log(`Database: ${databasePath}`)
