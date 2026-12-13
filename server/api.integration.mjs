@@ -8,7 +8,7 @@ import { searchUnsplashImages, searchYouTubeVideos } from './integrations.mjs'
 if (!process.env.DATABASE_URL) { try { process.loadEnvFile(new URL('../.env', import.meta.url)) } catch {} }
 assert.ok(process.env.DATABASE_URL, 'DATABASE_URL must be set (see .env) so the API tests can run against an isolated PostgreSQL schema')
 
-let mock, apiProcess, apiUrl, testPool, adminPool, createdSchemas = [], providerCalls = 0, providerDelayMs = 0, providerMode = 'invalid', systemPrompts = [], retryMessages = [], feasibilityCalls = 0, providerContexts = []
+let mock, fallbackMock, mockPort, fallbackPort, apiProcess, apiUrl, testPool, adminPool, createdSchemas = [], providerCalls = 0, providerDelayMs = 0, providerMode = 'invalid', fallbackMode = 'off', fallbackCalls = 0, fallbackBodies = [], systemPrompts = [], retryMessages = [], feasibilityCalls = 0, providerContexts = []
 const FACULTY_CODE = 'faculty-test-code'
 // Each spawned server gets its own throwaway schema in the same Neon database:
 // its tables are created on startup and the schema is dropped afterwards.
@@ -52,6 +52,17 @@ before(async()=>{
       recommendations:['Ask the student for a short progress check-in.'],
       caveats:['No check-in text is available to explain the lack of progress.'],
     }
+    if(providerMode==='primary-quota-risk') response=analysisReply(system,context)
+    if(providerMode==='primary-quota-risk'&&system.includes('Risk Assessment specialist')) {
+      res.writeHead(429,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({error:{code:'rate_limit_exceeded',message:'Rate limit reached for model mock-groq-model: tokens per minute (TPM)'}}))
+      return
+    }
+    if(providerMode==='auth-error') {
+      res.writeHead(401,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({error:{code:'invalid_api_key',message:'Incorrect API key provided.'}}))
+      return
+    }
     if(providerMode==='quota') {
       res.writeHead(429,{'Content-Type':'application/json'})
       res.end(JSON.stringify({error:{code:'billing_hard_limit_reached',message:'You have no credits remaining.'}}))
@@ -72,9 +83,26 @@ before(async()=>{
     if(providerDelayMs)setTimeout(reply,providerDelayMs);else reply()
   })
   await new Promise(resolve=>mock.listen(0,'127.0.0.1',resolve))
-  const providerPort=mock.address().port
+  const providerPort=mock.address().port; mockPort=providerPort
+  fallbackMock=createServer(async(req,res)=>{
+    const chunks=[]
+    for await(const chunk of req) chunks.push(chunk)
+    const payload=JSON.parse(Buffer.concat(chunks).toString())
+    fallbackCalls+=1; fallbackBodies.push(payload)
+    if(fallbackMode==='success') {
+      const system=payload.messages?.[0]?.content??''
+      const context=JSON.parse(payload.messages?.[1]?.content??'{}')
+      res.writeHead(200,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(analysisReply(system,context))}}]}))
+      return
+    }
+    res.writeHead(500,{'Content-Type':'application/json'})
+    res.end(JSON.stringify({error:{code:'provider_unavailable',message:'Fallback provider unavailable.'}}))
+  })
+  await new Promise(resolve=>fallbackMock.listen(0,'127.0.0.1',resolve))
+  fallbackPort=fallbackMock.address().port
   const port=await unusedPort();apiUrl=`http://127.0.0.1:${port}`
-  apiProcess=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'integration-test-only-secret',LLM_API_KEY:'mock-key',LLM_BASE_URL:`http://127.0.0.1:${providerPort}/v1`,DATABASE_URL:schemaDatabaseUrl(testSchema),FACULTY_ACCESS_CODE:FACULTY_CODE}})
+  apiProcess=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'integration-test-only-secret',LLM_API_KEY:'mock-key',GEMINI_API_KEY:'',LLM_BASE_URL:`http://127.0.0.1:${providerPort}/v1`,DATABASE_URL:schemaDatabaseUrl(testSchema),FACULTY_ACCESS_CODE:FACULTY_CODE}})
   let ready=false
   for(let i=0;i<200;i++) { try {const response=await fetch(`${apiUrl}/health`);if(response.ok){ready=true;break}}catch{} await new Promise(resolve=>setTimeout(resolve,100)) }
   assert.equal(ready,true,'API server should start')
@@ -109,6 +137,7 @@ async function waitForRun(runId,token) {
 after(async()=>{
   if(apiProcess&&apiProcess.exitCode===null) await new Promise(resolve=>{apiProcess.once('exit',resolve);apiProcess.kill()})
   if(mock) await new Promise(resolve=>mock.close(resolve))
+  if(fallbackMock) await new Promise(resolve=>fallbackMock.close(resolve))
   if(testPool) await testPool.end().catch(()=>{})
   for (const schema of [...createdSchemas]) await dropTestSchema(schema).catch(()=>{})
   if(adminPool) await adminPool.end().catch(()=>{})
@@ -521,6 +550,94 @@ test('risk agent output is normalized: severities canonicalized and a missing su
   } finally { providerMode='invalid' }
 })
 
+/** Spawn an isolated backend wired to both mock providers (primary + Gemini fallback). */
+async function spawnProviderChild() {
+  const schema = await createTestSchema('stratum_provider')
+  const port = await unusedPort()
+  const base = `http://127.0.0.1:${port}`
+  const child = spawn(process.execPath, ['server/index.mjs'], { cwd: process.cwd(), env: { ...process.env, PORT: String(port), FRONTEND_ORIGIN: 'http://localhost:5173', JWT_SECRET: 'provider-test-only-secret', LLM_API_KEY: 'mock-groq-key', LLM_MODEL: 'mock-groq-model', LLM_BASE_URL: `http://127.0.0.1:${mockPort}/v1`, GEMINI_API_KEY: 'mock-gemini-key', GEMINI_MODEL: 'mock-gemini-model', GEMINI_BASE_URL: `http://127.0.0.1:${fallbackPort}/v1`, DATABASE_URL: schemaDatabaseUrl(schema) } })
+  const call = (path, { token, method = 'GET', body } = {}) => fetch(`${base}${path}`, { method, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined })
+  let ready = false
+  for (let i = 0; i < 200; i++) { try { const response = await fetch(`${base}/health`); if (response.ok) { ready = true; break } } catch {} await new Promise(resolve => setTimeout(resolve, 100)) }
+  assert.equal(ready, true, 'provider child backend should start')
+  const close = async () => { if (child.exitCode === null) { child.kill(); await new Promise(resolve => child.once('exit', resolve)) } await dropTestSchema(schema).catch(() => {}) }
+  return { call, close }
+}
+
+async function providerChildProject(call, email) {
+  const student = await (await call('/auth/register', { method: 'POST', body: { name: 'Provider Student', email, password: 'SecurePass123' } })).json()
+  const profile = await (await call('/students', { method: 'POST', token: student.token, body: { name: 'Provider Student', course: 'Computer Science', year: '2nd year', skills: [{ skill: 'JavaScript', category: 'programming', level: 2, selfLevel: 2 }], priorProjects: 'one', weeklyHours: 8, assessment: { score: 55, level: 'intermediate', strengths: ['JavaScript'], growthAreas: [], verifiedShare: 0, assessedAt: new Date().toISOString() } } })).json()
+  const project = await (await call('/projects', { method: 'POST', token: student.token, body: { studentId: profile.id, title: 'Provider fallback project', description: 'A web application to record and review classroom attendance for a small student group.', domain: 'web', durationWeeks: 6 } })).json()
+  return { student, project }
+}
+
+async function pollChildRun(call, runId, token) {
+  let current
+  for (let i = 0; i < 600; i++) { current = await (await call(`/pipeline-runs/${runId}`, { token })).json(); if (['failed', 'completed', 'cancelled'].includes(current.status)) break; await new Promise(resolve => setTimeout(resolve, 50)) }
+  return current
+}
+
+test('Groq success needs no fallback: Gemini is not called, including for validation retries', async () => {
+  providerMode = 'analysis'; fallbackMode = 'success'; feasibilityCalls = 0; fallbackCalls = 0; fallbackBodies = []
+  const { call, close } = await spawnProviderChild()
+  try {
+    const health = await (await call('/health')).json()
+    assert.equal(health.providerConfigured, true)
+    assert.equal(health.fallbackConfigured, true)
+    assert.equal(health.model, 'mock-groq-model')
+    const { student, project } = await providerChildProject(call, 'provider-groq-ok@example.test')
+    const run = await (await call(`/projects/${project.id}/pipeline-runs`, { method: 'POST', token: student.token })).json()
+    const finished = await pollChildRun(call, run.id, student.token)
+    assert.equal(finished.status, 'completed', finished.error)
+    assert.equal(fallbackCalls, 0)
+  } finally { await close(); providerMode = 'invalid'; fallbackMode = 'off' }
+})
+
+test('Groq rate limit on the risk agent falls back to Gemini with Gemini request shape', async () => {
+  providerMode = 'primary-quota-risk'; fallbackMode = 'success'; feasibilityCalls = 0; fallbackCalls = 0; fallbackBodies = []
+  const { call, close } = await spawnProviderChild()
+  try {
+    const { student, project } = await providerChildProject(call, 'provider-gemini-fallback@example.test')
+    const run = await (await call(`/projects/${project.id}/pipeline-runs`, { method: 'POST', token: student.token })).json()
+    const finished = await pollChildRun(call, run.id, student.token)
+    assert.equal(finished.status, 'completed', finished.error)
+    assert.equal(finished.results.risk.summary, 'Manageable risks.')
+    assert.equal(fallbackCalls, 1)
+    assert.equal(fallbackBodies[0].model, 'mock-gemini-model')
+    assert.equal(fallbackBodies[0].max_tokens, 1000)
+    assert.equal(fallbackBodies[0].max_completion_tokens, undefined)
+    assert.deepEqual(fallbackBodies[0].response_format, { type: 'json_object' })
+  } finally { await close(); providerMode = 'invalid'; fallbackMode = 'off' }
+})
+
+test('both providers failing stops after bounded attempts and fails the run', async () => {
+  providerMode = 'quota'; fallbackMode = 'error'; feasibilityCalls = 0; fallbackCalls = 0; fallbackBodies = []
+  const { call, close } = await spawnProviderChild()
+  try {
+    const { student, project } = await providerChildProject(call, 'provider-both-fail@example.test')
+    const primaryBefore = providerCalls
+    const run = await (await call(`/projects/${project.id}/pipeline-runs`, { method: 'POST', token: student.token })).json()
+    const finished = await pollChildRun(call, run.id, student.token)
+    assert.equal(finished.status, 'failed')
+    assert.match(finished.error ?? '', /failed/)
+    assert.ok(providerCalls - primaryBefore >= 1 && providerCalls - primaryBefore <= 2, `primary attempts bounded, got ${providerCalls - primaryBefore}`)
+    assert.ok(fallbackCalls >= 1 && fallbackCalls <= 2, `fallback attempts bounded, got ${fallbackCalls}`)
+  } finally { await close(); providerMode = 'invalid'; fallbackMode = 'off' }
+})
+
+test('invalid primary credentials do not switch to the fallback provider', async () => {
+  providerMode = 'auth-error'; fallbackMode = 'success'; feasibilityCalls = 0; fallbackCalls = 0; fallbackBodies = []
+  const { call, close } = await spawnProviderChild()
+  try {
+    const { student, project } = await providerChildProject(call, 'provider-auth-error@example.test')
+    const run = await (await call(`/projects/${project.id}/pipeline-runs`, { method: 'POST', token: student.token })).json()
+    const finished = await pollChildRun(call, run.id, student.token)
+    assert.equal(finished.status, 'failed')
+    assert.match(finished.error ?? '', /401/)
+    assert.equal(fallbackCalls, 0)
+  } finally { await close(); providerMode = 'invalid'; fallbackMode = 'off' }
+})
+
 test('end to end: idea, four agents, progress, mentor, report, then faculty monitoring with an AI summary',async()=>{
   providerMode='analysis'; feasibilityCalls=0; retryMessages=[]
   try {
@@ -774,7 +891,7 @@ test('a backend without an LLM key supports labelled built-in analysis, workspac
   const fallbackSchema=await createTestSchema('stratum_fallback')
   const port=await unusedPort()
   const base=`http://127.0.0.1:${port}`
-  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'fallback-test-only-secret',LLM_API_KEY:'',DATABASE_URL:schemaDatabaseUrl(fallbackSchema)}})
+  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'fallback-test-only-secret',LLM_API_KEY:'',SMTP_HOST:'',SMTP_PORT:'',SMTP_SECURE:'',SMTP_USER:'',SMTP_PASS:'',MAIL_FROM:'',DATABASE_URL:schemaDatabaseUrl(fallbackSchema)}})
   const call=(path,{token,method='GET',body}={})=>fetch(`${base}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
   try {
     let ready=false
@@ -805,6 +922,14 @@ test('a backend without an LLM key supports labelled built-in analysis, workspac
     const mentor=await call(`/projects/${project.id}/mentor/messages`,{method:'POST',token:student.token,body:{text:'What should I build next?'}})
     assert.equal(mentor.status,201)
     assert.match((await mentor.json()).mentorReply.text,/Built-in mentor \(live AI not configured\)/)
+    // Password recovery must not depend on an LLM: with no provider key and no SMTP
+    // configured it answers from the mailer check alone and never calls a model.
+    const health=await (await call('/health')).json()
+    assert.equal(health.providerConfigured,false)
+    assert.equal(health.smtpConfigured,false)
+    const recovery=await call('/auth/forgot-password',{method:'POST',body:{email:'fallback@example.test'}})
+    assert.equal(recovery.status,503)
+    assert.match((await recovery.json()).message,/Password recovery email is not configured/)
   } finally {
     if(child.exitCode===null){child.kill();await new Promise(resolve=>child.once('exit',resolve))}
     await dropTestSchema(fallbackSchema).catch(()=>{})
