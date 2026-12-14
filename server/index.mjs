@@ -1,6 +1,5 @@
 import { createServer } from 'node:http'
 import { z } from 'zod'
-import nodemailer from 'nodemailer'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { dirname, resolve } from 'node:path'
@@ -18,6 +17,7 @@ const { authenticate, createProject, databasePath, deleteProject, getMilestonePr
   assignMentor, assignUnassigned, facultyMembers, getFacultyProfile, saveFacultyProfile, getMentor, setMentor, getProjectWithMentor,
   assertFacultyProjectAccess, assertFacultyDomainAccess, listProjectsForFaculty, DOMAIN_ACCESS_MESSAGE,
   listDoubtSessions, createDoubtSession, decideDoubtSession, completeDoubtSession, requestDoubtSessionTimeChange, respondToDoubtSessionTimeChange, listDoubtSessionNotifications, markDoubtSessionNotificationRead, markAllDoubtSessionNotificationsRead } = await import('./store.mjs')
+const { createEmailService } = await import('./email.mjs')
 const DOMAINS = ['ai_ml','web','mobile','iot','data','other']
 const facultyProfileSchema = z.object({ name: z.string().trim().min(2).max(50).optional(), specializations: z.array(z.enum(DOMAINS)).min(1).max(3).transform(list => [...new Set(list)]), capacity: z.number().int().min(1).max(60).default(15), department: z.string().trim().min(2, 'Enter your department.').max(80) })
 // Projects created before mentors existed (or while there was no faculty) get one now.
@@ -40,14 +40,9 @@ const llmProviders = [
   ...(apiKey ? [{ name: 'Groq', model, baseUrl, apiKey, tokenParam: 'max_completion_tokens' }] : []),
   ...(geminiApiKey ? [{ name: 'Gemini', model: geminiModel, baseUrl: geminiBaseUrl, apiKey: geminiApiKey, tokenParam: 'max_tokens' }] : []),
 ]
-const frontendOrigin = process.env.FRONTEND_ORIGIN ?? 'http://localhost:5173'
-const appBaseUrl = (process.env.APP_BASE_URL ?? frontendOrigin).replace(/\/$/,'')
-const smtpHost=process.env.SMTP_HOST?.trim() ?? ''
-const smtpPort=Number(process.env.SMTP_PORT ?? 587)
-const smtpUser=process.env.SMTP_USER?.trim() ?? ''
-const smtpPass=process.env.SMTP_PASS ?? ''
-const smtpFrom=process.env.SMTP_FROM?.trim() || smtpUser
-const mailer=smtpHost&&smtpUser&&smtpPass&&smtpFrom&&Number.isInteger(smtpPort)&&smtpPort>0&&smtpPort<=65535 ? nodemailer.createTransport({host:smtpHost,port:smtpPort,secure:smtpPort===465,auth:{user:smtpUser,pass:smtpPass}}) : null
+const frontendOrigin = (process.env.FRONTEND_ORIGIN?.trim() || 'http://localhost:5173').replace(/\/+$/, '')
+const appBaseUrl = (process.env.APP_BASE_URL?.trim() || frontendOrigin).replace(/\/+$/, '')
+const emailService = createEmailService()
 const youtubeApiKey = process.env.YOUTUBE_API_KEY?.trim() || ''
 const unsplashAccessKey = process.env.UNSPLASH_ACCESS_KEY?.trim() || ''
 const requestTimeoutMs = Number(process.env.LLM_TIMEOUT_MS ?? 60000)
@@ -662,7 +657,8 @@ const server = createServer(async (request, response) => {
       providerConfigured: Boolean(llmProviders.length),
       fallbackConfigured: Boolean(geminiApiKey),
       providerBaseUrl: baseUrl,
-      smtpConfigured: Boolean(mailer),
+      emailConfigured: emailService.configured,
+      resendConfigured: emailService.configured,
       youtubeConfigured: Boolean(youtubeApiKey),
       unsplashConfigured: Boolean(unsplashAccessKey),
       model,
@@ -694,7 +690,7 @@ const server = createServer(async (request, response) => {
       catch(error) { attempts.count+=1; attempts.until=Date.now()+15*60*1000; loginFailures.set(key,attempts); auditLog('auth_login_failure', {}); throw error }
     }
     if (request.method === 'POST' && url.pathname === '/auth/forgot-password') {
-      if(!mailer) throw Object.assign(new Error('Password recovery email is not configured. Add SMTP settings to the backend .env and restart the server.'),{status:503})
+      if(!emailService.configured) throw Object.assign(new Error('Password recovery email is not configured. Add RESEND_API_KEY and MAIL_FROM to the backend environment and restart the server.'),{status:503})
       const body=z.object({email:z.email().max(254)}).parse(await readJson(request))
       const normalized=body.email.trim().toLowerCase()
       const rateKey=createHash('sha256').update(request.socket.remoteAddress ?? 'unknown').digest('hex')
@@ -704,34 +700,18 @@ const server = createServer(async (request, response) => {
       rate.count+=1; passwordResetAttempts.set(rateKey,rate)
       const token=randomBytes(32).toString('base64url')
       const tokenHash=createHash('sha256').update(token).digest('hex')
-      const user=await createPasswordResetToken(normalized,tokenHash,Date.now()+30*60*1000)
-      sendJson(request,response,202,{message:'If an account exists for that email, a password reset link will be sent shortly.'})
-      if(user) setImmediate(async()=>{
+      const user=await createPasswordResetToken(normalized,tokenHash,Math.floor(Date.now()/1000)+30*60)
+      if(user) {
         try {
           const resetUrl=new URL('/forgot-password',appBaseUrl)
           resetUrl.searchParams.set('token',token)
-          const safeName=user.name.replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))
-          await mailer.sendMail({
-            from:smtpFrom,
-            to:user.email,
-            subject:'Reset your Stratum password',
-            text:`Hello ${user.name},\n\nUse this one-time link to reset your Stratum password. It expires in 30 minutes.\n\n${resetUrl}\n\nIf you did not request this, you can ignore this email.`,
-            html:`<p>Hello ${safeName},</p><p>Use this one-time link to reset your Stratum password. It expires in 30 minutes.</p><p><a href="${resetUrl}">Reset password</a></p><p>If you did not request this, you can ignore this email.</p>`,
-          })
-        } catch (error) {
-          await discardPasswordResetToken(tokenHash)
-          const diagnostic = error && typeof error === 'object' ? error : null
-          const safeMessage = (typeof diagnostic?.message === 'string' ? diagnostic.message : 'Unknown SMTP error')
-            .replaceAll(smtpPass, '[redacted]')
-            .replaceAll(smtpUser, '[redacted]')
-          console.error('[Password recovery] Email delivery failed; reset token removed.', {
-            code: diagnostic?.code,
-            command: diagnostic?.command,
-            responseCode: diagnostic?.responseCode,
-            message: safeMessage,
-          })
+          await emailService.sendPasswordResetEmail({to:user.email,name:user.name,resetUrl:resetUrl.toString()})
+        } catch(error) {
+          await discardPasswordResetToken(tokenHash).catch(()=>{})
+          throw error?.status ? error : Object.assign(new Error('Password recovery email could not be sent. Please try again later.'),{status:503})
         }
-      })
+      }
+      sendJson(request,response,202,{message:'If an account exists for that email, a password reset link will be sent shortly.'})
       return
     }
     if (request.method === 'POST' && url.pathname === '/auth/reset-password') {
@@ -1297,4 +1277,5 @@ server.listen(port, '0.0.0.0', () => {
   console.log(`ProjectMentor LLM backend listening on http://localhost:${port}`)
   console.log(`Provider: ${llmProviders.length ? llmProviders.map(provider => `${provider.name} ${provider.model} at ${provider.baseUrl}`).join('; ') : 'not configured (set LLM_API_KEY)'}`)
   console.log(`Database: ${databasePath}`)
+  console.log(`Email: ${emailService.configured ? 'Resend configured' : 'not configured (set RESEND_API_KEY)'}`)
 })

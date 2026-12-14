@@ -178,7 +178,7 @@ function RequestPasswordReset({ state }: { state: FromState }) {
     {sent ? <div className="form-success" role="status"><CircleCheck size={16}/> If an account exists for that email, a reset link will arrive shortly. Check your inbox and spam folder.</div> : <form onSubmit={submit} noValidate>
       {errors.root&&<p className="form-error" role="alert"><CircleAlert size={15}/>{errors.root.message}</p>}
       <Field label="Email" icon={Mail} error={errors.email?.message} input={register('email')} type="email" placeholder="name@college.edu" autoComplete="email" inputMode="email" autoFocus={!state?.email}/>
-      {isDemoMode&&<p className="auth-note"><Info size={14}/>Email recovery is available with the authenticated backend and SMTP configured.</p>}
+      {isDemoMode&&<p className="auth-note"><Info size={14}/>Email recovery is available with the authenticated backend and email delivery configured.</p>}
       <SubmitButton busy={isSubmitting} busyLabel="Sending link…">Email me a reset link</SubmitButton>
     </form>}
   </AuthCard>

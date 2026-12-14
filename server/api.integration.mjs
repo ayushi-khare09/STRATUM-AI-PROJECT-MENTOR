@@ -102,7 +102,7 @@ before(async()=>{
   await new Promise(resolve=>fallbackMock.listen(0,'127.0.0.1',resolve))
   fallbackPort=fallbackMock.address().port
   const port=await unusedPort();apiUrl=`http://127.0.0.1:${port}`
-  apiProcess=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'integration-test-only-secret',LLM_API_KEY:'mock-key',GEMINI_API_KEY:'',LLM_BASE_URL:`http://127.0.0.1:${providerPort}/v1`,DATABASE_URL:schemaDatabaseUrl(testSchema),FACULTY_ACCESS_CODE:FACULTY_CODE}})
+  apiProcess=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'integration-test-only-secret',LLM_API_KEY:'mock-key',GEMINI_API_KEY:'',RESEND_API_KEY:'',RESEND_BASE_URL:'',LLM_BASE_URL:`http://127.0.0.1:${providerPort}/v1`,DATABASE_URL:schemaDatabaseUrl(testSchema),FACULTY_ACCESS_CODE:FACULTY_CODE}})
   let ready=false
   for(let i=0;i<200;i++) { try {const response=await fetch(`${apiUrl}/health`);if(response.ok){ready=true;break}}catch{} await new Promise(resolve=>setTimeout(resolve,100)) }
   assert.equal(ready,true,'API server should start')
@@ -887,11 +887,77 @@ test('domain authorization limits faculty visibility and sessions, and profile u
   assert.equal((await request(`/faculty/projects/${ai.project.id}/reports`,{token:faculty.token})).status,200)
 })
 
+test('password reset emails use Resend and complete against PostgreSQL',async()=>{
+  const schema=await createTestSchema('stratum_resend')
+  const payloads=[]
+  let resendMode='success'
+  const resendMock=createServer(async(req,res)=>{
+    const chunks=[]
+    for await(const chunk of req) chunks.push(chunk)
+    let payload={}
+    try{ payload=JSON.parse(Buffer.concat(chunks).toString())||{} }catch{}
+    payloads.push(payload)
+    if(req.method!=='POST'||req.url!=='/emails'){res.writeHead(404,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'not found'}));return}
+    if(resendMode==='success'){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({id:'mock_resend_email_id'}))}
+    else{res.writeHead(422,{'Content-Type':'application/json'});res.end(JSON.stringify({name:'validation_error',message:'Mock Resend rejected the sender.',statusCode:422}))}
+  })
+  await new Promise(resolve=>resendMock.listen(0,'127.0.0.1',resolve))
+  const resendPort=resendMock.address().port
+  const port=await unusedPort()
+  const base=`http://127.0.0.1:${port}`
+  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',APP_BASE_URL:'http://localhost:5173',JWT_SECRET:'resend-test-only-secret',LLM_API_KEY:'',GEMINI_API_KEY:'',RESEND_API_KEY:'re_test_mock_key',RESEND_BASE_URL:`http://127.0.0.1:${resendPort}`,MAIL_FROM:'onboarding@resend.dev',DATABASE_URL:schemaDatabaseUrl(schema)}})
+  const call=(path,{token,method='GET',body}={})=>fetch(`${base}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
+  try {
+    let ready=false
+    for(let i=0;i<200;i++){try{const response=await fetch(`${base}/health`);if(response.ok){ready=true;break}}catch{}await new Promise(resolve=>setTimeout(resolve,100))}
+    assert.equal(ready,true,'Resend test backend should start')
+    const health=await (await call('/health')).json()
+    assert.equal(health.resendConfigured,true)
+    assert.equal(health.emailConfigured,true)
+
+    const registered=await (await call('/auth/register',{method:'POST',body:{name:'Resend User',email:'resend@example.test',password:'SecurePass123'}})).json()
+    assert.ok(registered.token,'test user should register')
+
+    const recovery=await call('/auth/forgot-password',{method:'POST',body:{email:'resend@example.test'}})
+    assert.equal(recovery.status,202)
+    assert.equal(payloads.length,1)
+    const payload=payloads[0]
+    assert.equal(payload.from,'onboarding@resend.dev')
+    assert.equal(payload.to,'resend@example.test')
+    assert.equal(payload.subject,'Reset your Stratum password')
+    const token=payload.text.match(/token=([A-Za-z0-9_-]+)/)?.[1]
+    assert.ok(token,'Resend payload should contain a reset token')
+    assert.ok(payload.html.includes(`href="http://localhost:5173/forgot-password?token=${token}"`),'reset link should use APP_BASE_URL and the existing frontend path')
+
+    const reset=await call('/auth/reset-password',{method:'POST',body:{token,password:'NewSecurePass456'}})
+    assert.equal(reset.status,200)
+    assert.equal((await call('/auth/login',{method:'POST',body:{email:'resend@example.test',password:'SecurePass123'}})).status,401,'old password should stop working after reset')
+    assert.equal((await call('/auth/login',{method:'POST',body:{email:'resend@example.test',password:'NewSecurePass456'}})).status,200,'new password should work after reset')
+
+    resendMode='error'
+    const failedRecovery=await call('/auth/forgot-password',{method:'POST',body:{email:'resend@example.test'}})
+    assert.equal(failedRecovery.status,503,'provider rejection must not be reported as a queued reset')
+    assert.equal(payloads.length,2)
+    const failedToken=payloads[1].text.match(/token=([A-Za-z0-9_-]+)/)?.[1]
+    assert.ok(failedToken)
+    assert.equal((await call('/auth/reset-password',{method:'POST',body:{token:failedToken,password:'AnotherPass789'}})).status,400,'token from a rejected email must be discarded')
+
+    resendMode='success'
+    const unknown=await call('/auth/forgot-password',{method:'POST',body:{email:'nobody@example.test'}})
+    assert.equal(unknown.status,202)
+    assert.equal(payloads.length,2,'unknown accounts should not trigger a provider send')
+  } finally {
+    if(child.exitCode===null){child.kill();await new Promise(resolve=>child.once('exit',resolve))}
+    await new Promise(resolve=>resendMock.close(resolve)).catch(()=>{})
+    await dropTestSchema(schema).catch(()=>{})
+  }
+})
+
 test('a backend without an LLM key supports labelled built-in analysis, workspace and mentor replies',async()=>{
   const fallbackSchema=await createTestSchema('stratum_fallback')
   const port=await unusedPort()
   const base=`http://127.0.0.1:${port}`
-  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'fallback-test-only-secret',LLM_API_KEY:'',SMTP_HOST:'',SMTP_PORT:'',SMTP_SECURE:'',SMTP_USER:'',SMTP_PASS:'',MAIL_FROM:'',DATABASE_URL:schemaDatabaseUrl(fallbackSchema)}})
+  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'fallback-test-only-secret',LLM_API_KEY:'',RESEND_API_KEY:'',RESEND_BASE_URL:'',MAIL_FROM:'onboarding@resend.dev',DATABASE_URL:schemaDatabaseUrl(fallbackSchema)}})
   const call=(path,{token,method='GET',body}={})=>fetch(`${base}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
   try {
     let ready=false
@@ -922,11 +988,12 @@ test('a backend without an LLM key supports labelled built-in analysis, workspac
     const mentor=await call(`/projects/${project.id}/mentor/messages`,{method:'POST',token:student.token,body:{text:'What should I build next?'}})
     assert.equal(mentor.status,201)
     assert.match((await mentor.json()).mentorReply.text,/Built-in mentor \(live AI not configured\)/)
-    // Password recovery must not depend on an LLM: with no provider key and no SMTP
-    // configured it answers from the mailer check alone and never calls a model.
+    // Password recovery must not depend on an LLM: with no provider key and no Resend
+    // configured it answers from the email configuration check alone and never calls a model.
     const health=await (await call('/health')).json()
     assert.equal(health.providerConfigured,false)
-    assert.equal(health.smtpConfigured,false)
+    assert.equal(health.emailConfigured,false)
+    assert.equal(health.resendConfigured,false)
     const recovery=await call('/auth/forgot-password',{method:'POST',body:{email:'fallback@example.test'}})
     assert.equal(recovery.status,503)
     assert.match((await recovery.json()).message,/Password recovery email is not configured/)

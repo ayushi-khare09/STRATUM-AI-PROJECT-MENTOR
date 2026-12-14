@@ -164,7 +164,7 @@ export async function login({ email, password }) {
   return createSession({ id: row.id, name: row.name, email: row.email, createdAt: row.created_at, role: row.role })
 }
 
-/** Save only a hash of a random, short-lived reset token. Unknown email returns null. */
+/** Save only a hash of a random, short-lived reset token. expiresAt is epoch seconds; unknown email returns null. */
 export async function createPasswordResetToken(email, tokenHash, expiresAt) {
   const normalized = email.trim().toLowerCase()
   const user = await queryOne('SELECT id,name,email FROM users WHERE email=$1', [normalized])
@@ -181,10 +181,10 @@ export async function discardPasswordResetToken(tokenHash) {
 
 /** Consume a valid token once, update the scrypt password hash, and revoke sessions and reset links. */
 export async function resetPasswordWithToken(tokenHash, password) {
-  const candidate = await queryOne('SELECT id,user_id AS "userId" FROM password_reset_tokens WHERE token_hash=$1 AND used_at IS NULL AND expires_at>$2', [tokenHash, Date.now()])
+  const candidate = await queryOne('SELECT id,user_id AS "userId" FROM password_reset_tokens WHERE token_hash=$1 AND used_at IS NULL AND expires_at>$2', [tokenHash, Math.floor(Date.now() / 1000)])
   if (!candidate) throw Object.assign(new Error('This reset link is invalid or has expired. Request a new one.'), { status: 400 })
   const passwordHash = await hashPassword(password)
-  const usedAt = Date.now()
+  const usedAt = Math.floor(Date.now() / 1000)
   const client = await pool.connect()
   try {
     await client.query('BEGIN')

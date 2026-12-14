@@ -57,7 +57,7 @@ flowchart TD
 ## Known limitations
 
 - SQLite, in-memory login throttling, and the in-process run worker are for a single-machine classroom demo; restarts can interrupt active runs.
-- Email password reset is available only when the authenticated backend has SMTP settings configured; browser-only demo accounts cannot receive reset emails.
+- Email password reset is available only when the authenticated backend has Resend configured; browser-only demo accounts cannot receive reset emails.
 - The browser keeps a bearer session token in local storage. Use secure, httpOnly cookies, HTTPS, CSRF defenses, and a production identity/security review before public deployment.
 - Every agent has one retry; repeated rate limits or invalid output still fail the run.
 - OpenAI output is advisory. Students and faculty should review feasibility, technology choices, estimates, and risks.

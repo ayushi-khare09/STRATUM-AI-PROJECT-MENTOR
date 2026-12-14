@@ -174,7 +174,7 @@ npm run dev
 
 1. Copy `.env.example` to `.env` in the project root. The backend also reads `server/.env` for compatibility with setups that created the file from inside the `server` folder; values in `server/.env` take precedence if both files define the same setting.
 2. Set `JWT_SECRET` to a random secret and `LLM_API_KEY` to your Groq API key in `.env`. Never put provider keys in a `VITE_` variable or share them in chat. Set `YOUTUBE_API_KEY` and `UNSPLASH_ACCESS_KEY` in the backend `.env` to enable live tutorial and image search. To allow faculty sign-up, set `FACULTY_ACCESS_CODE` to a private code you share only with faculty; keep it in `.env`, not `.env.example`.
-   - **Email password recovery:** set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` from your email provider, and set `APP_BASE_URL` to the address students and teachers use to open Stratum. Keep SMTP credentials only in `.env`. Nodemailer uses SMTP so you can change mail providers without changing application code.
+   - **Email password recovery:** set `RESEND_API_KEY` and `MAIL_FROM` in the backend `.env`, and set `APP_BASE_URL` to the deployed frontend origin, e.g. your Vercel URL. Keep the Resend key only in backend environment variables. For initial testing, `MAIL_FROM=onboarding@resend.dev` can send only to the Resend account owner; after verifying a domain in Resend, use a sender from that domain.
    - **Groq:** set `LLM_BASE_URL=https://api.groq.com/openai/v1` and `LLM_MODEL=openai/gpt-oss-120b` (the `.env.example` defaults).
    - Optional: `LLM_MAX_TOKENS` (default 4000) limits each answer; `LLM_TIMEOUT_MS` (default 60000) limits the wait for each request.
 3. Leave `VITE_API_BASE_URL=http://127.0.0.1:3000`; it switches account and project data to the server. The SQLite database lives at `server/data/projectmentor.sqlite`, resolved from the project folder regardless of which terminal folder starts the server. The API prints the full database path at startup.
@@ -199,7 +199,7 @@ Each initial live analysis makes four AI requests, one per agent. Each agent ret
 ### Security and known limitations
 
 - The API binds to `127.0.0.1`; it is a classroom/demo server, not ready for public deployment.
-- Password recovery requires SMTP credentials in the backend `.env`; reset links are one-time and expire after 30 minutes.
+- Password recovery requires Resend configured in the backend environment; reset links are one-time and expire after 30 minutes.
 - Sessions are bearer tokens held by the frontend in local storage; use HTTPS and secure, httpOnly cookies before production deployment.
 - SQLite is appropriate for a single-machine demo. Use a managed database, migrations, backups, and a durable job queue before multi-user hosting.
 - The server enforces record ownership and login throttling, but needs additional production controls such as CSRF protection, audit logging, secret rotation, and deployment-level rate limits.

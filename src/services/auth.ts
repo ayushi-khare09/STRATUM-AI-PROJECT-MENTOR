@@ -91,7 +91,7 @@ export const auth = {
 
   /** Ask the authenticated backend to email a one-time reset link. */
   async requestPasswordReset(rawEmail: string): Promise<{ message: string }> {
-    if (isDemoMode) throw new ApiError('Email password recovery needs the authenticated backend and SMTP settings. Demo accounts are stored only in this browser.',503)
+    if (isDemoMode) throw new ApiError('Email password recovery needs the authenticated backend and email settings. Demo accounts are stored only in this browser.',503)
     return http<{message:string}>('/auth/forgot-password',{method:'POST',body:JSON.stringify({email:normaliseEmail(rawEmail)})})
   },
 
