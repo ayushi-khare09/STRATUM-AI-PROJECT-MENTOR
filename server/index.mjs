@@ -41,6 +41,8 @@ const llmProviders = [
   ...(geminiApiKey ? [{ name: 'Gemini', model: geminiModel, baseUrl: geminiBaseUrl, apiKey: geminiApiKey, tokenParam: 'max_tokens' }] : []),
 ]
 const frontendOrigin = (process.env.FRONTEND_ORIGIN?.trim() || 'http://localhost:5173').replace(/\/+$/, '')
+// APP_BASE_URL is the public frontend the reset link opens. FRONTEND_ORIGIN is only the
+// dev/local allowlist and fallback: it must never leak into an emailed link.
 const appBaseUrl = (process.env.APP_BASE_URL?.trim() || frontendOrigin).replace(/\/+$/, '')
 const emailService = createEmailService()
 const youtubeApiKey = process.env.YOUTUBE_API_KEY?.trim() || ''
@@ -703,7 +705,7 @@ const server = createServer(async (request, response) => {
       const user=await createPasswordResetToken(normalized,tokenHash,Math.floor(Date.now()/1000)+30*60)
       if(user) {
         try {
-          const resetUrl=new URL('/forgot-password',appBaseUrl)
+          const resetUrl=new URL('/reset-password',appBaseUrl)
           resetUrl.searchParams.set('token',token)
           await emailService.sendPasswordResetEmail({to:user.email,name:user.name,resetUrl:resetUrl.toString()})
         } catch(error) {

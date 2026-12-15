@@ -162,7 +162,8 @@ export function ForgotPassword() {
   const state = useLocation().state as FromState
   const [searchParams] = useSearchParams()
   const token=searchParams.get('token')
-  return token ? <CompletePasswordReset token={token} state={state} /> : <RequestPasswordReset state={state} />
+  if (!token) return <RequestPasswordReset state={state} />
+  return <CompletePasswordReset token={token} state={state} />
 }
 
 function RequestPasswordReset({ state }: { state: FromState }) {
@@ -186,6 +187,8 @@ function RequestPasswordReset({ state }: { state: FromState }) {
 
 function CompletePasswordReset({ token,state }: { token:string; state:FromState }) {
   const navigate=useNavigate()
+  const [searchParams]=useSearchParams()
+  const resetToken=searchParams.get('token') ?? token
   const {register,handleSubmit,watch,setError,formState:{errors,isSubmitting}}=useForm<z.infer<typeof resetPasswordSchema>>({
     resolver:zodResolver(resetPasswordSchema),mode:'onSubmit',reValidateMode:'onChange',defaultValues:{password:'',confirm:''},
   })
@@ -194,7 +197,7 @@ function CompletePasswordReset({ token,state }: { token:string; state:FromState 
   const matches=confirm.length>0&&confirm===password&&!errors.confirm
   const submit=handleSubmit(async({password})=>{
     try {
-      await auth.resetPasswordWithToken(token,password)
+      await auth.resetPasswordWithToken(resetToken,password)
       navigate('/sign-in',{replace:true,state:{from:state?.from,notice:'Password updated. Sign in with your new password.'}})
     } catch(error) { setError('root',{message:errorMessage(error)}) }
   })
@@ -207,6 +210,15 @@ function CompletePasswordReset({ token,state }: { token:string; state:FromState 
       <SubmitButton busy={isSubmitting} busyLabel="Updating password…">Update password</SubmitButton>
     </form>
   </AuthCard>
+}
+
+/** Standalone entry point for emailed links: the same form as /forgot-password?token=… under the
+ * stable /reset-password path, so links survive page refresh and direct navigation. */
+export function ResetPassword() {
+  const [searchParams]=useSearchParams()
+  const token=searchParams.get('token')
+  if(!token) return <RequestPasswordReset state={null} />
+  return <CompletePasswordReset token={token} state={null} />
 }
 
 /** 3-step strength bar plus the rules it is based on (same rules as the schema). */

@@ -191,7 +191,7 @@ The local proxy is implemented in `server/index.mjs`. It validates the incoming 
 
 **Storage and deployment.** The local backend stores accounts, profiles, projects and runs in SQLite at `server/data/projectmentor.sqlite`. The server binds to loopback for development. This setup is for a single-machine demo; production needs a managed database, migrations, durable queue, HTTPS, secure cookies, and operational controls.
 
-**Password recovery configuration.** Email recovery is unavailable in browser-only demo mode. Configure `RESEND_API_KEY`, `MAIL_FROM`, and `APP_BASE_URL` in the private backend environment. Successful and unknown-account reset requests return the same generic `202`; if Resend rejects delivery for an existing account, the token is discarded and the request returns a generic `503`. The backend builds links only from the configured `APP_BASE_URL`, never from an incoming Host header.
+**Password recovery configuration.** Email recovery is unavailable in browser-only demo mode. Configure `RESEND_API_KEY`, `MAIL_FROM`, and `APP_BASE_URL` in the private backend environment. Successful and unknown-account reset requests return the same generic `202`; if Resend rejects delivery for an existing account, the token is discarded and the request returns a generic `503`. The backend builds links only from the configured `APP_BASE_URL`, never from an incoming Host header. Emails use the stable `/reset-password?token=…` path (Vercel SPA rewrites serve the app for it); `/forgot-password?token=…` remains supported. `FRONTEND_ORIGIN` is the local/CORS allowlist and must not be set to a production URL: `APP_BASE_URL` drives emailed links.
 
 ---
 
@@ -226,7 +226,7 @@ Copy `.env.example` to `.env`, set `JWT_SECRET` and `LLM_API_KEY` there, then ru
 
 **Accounts:** `src/services/auth.ts`, `src/auth/AuthContext.tsx` (`useAuth`, `RequireAuth`), `src/pages/Auth.tsx`, `src/components/UserMenu.tsx`. In demo mode, accounts live in this browser with salted SHA-256 hashes. That only makes the flow demonstrable; it is not real security.
 
-**Routes:** `/` · `/register` · `/sign-in` · `/forgot-password` are public. `/onboarding` · `/create` · `/projects` · `/projects/:projectId` require a student account. `/faculty` · `/faculty/projects/:projectId` require a faculty account (`RequireFaculty`); faculty who open a student page are sent to `/faculty`.
+**Routes:** `/` · `/register` · `/sign-in` · `/forgot-password` · `/reset-password` are public. Password reset links point at `/reset-password?token=…`; `/forgot-password?token=…` is the legacy in-page form and still works. `/onboarding` · `/create` · `/projects` · `/projects/:projectId` require a student account. `/faculty` · `/faculty/projects/:projectId` require a faculty account (`RequireFaculty`); faculty who open a student page are sent to `/faculty`.
 
 ## 6. Milestone 4 additions
 

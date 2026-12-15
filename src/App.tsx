@@ -20,11 +20,12 @@ const Workspace = lazy(() => import('./pages/Workspace'))
 const Settings = lazy(() => import('./pages/Settings'))
 const FacultyDashboard = lazy(() => import('./pages/FacultyDashboard'))
 const FacultyProject = lazy(() => import('./pages/FacultyProject'))
-import { ForgotPassword, Register, SignIn } from './pages/Auth'
+import { ForgotPassword, Register, ResetPassword, SignIn } from './pages/Auth'
 import { InspirationModal } from './components/InspirationModal'
 
 const pageTitle = (pathname: string) =>
   pathname === '/sign-in' ? 'Sign in · Stratum'
+    : pathname === '/reset-password' ? 'Reset password · Stratum'
     : pathname === '/forgot-password' ? 'Forgot password · Stratum'
     : pathname === '/register' ? 'Create account · Stratum'
     : pathname === '/onboarding' ? 'Your profile · Stratum'
@@ -62,7 +63,7 @@ function App() {
   const [profile, setProfile] = useState<StudentProfile | null>(() => api.getProfile())
   const isLanding = location.pathname === '/' && !user
   const isFaculty = user?.role === 'faculty'
-  const isStudentShell = Boolean(user && !['/sign-in', '/register', '/forgot-password'].includes(location.pathname))
+  const isStudentShell = Boolean(user && !['/sign-in', '/register', '/forgot-password', '/reset-password'].includes(location.pathname))
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   // Each account has its own profile: reload it whenever someone signs in or out.
   useEffect(() => {
@@ -114,6 +115,7 @@ function App() {
               <Route path="/register" element={<Register />} />
               <Route path="/sign-in" element={<SignIn />} />
               <Route path="/forgot-password" element={<ForgotPassword />} />
+              <Route path="/reset-password" element={<ResetPassword />} />
               <Route path="/onboarding" element={<RequireAuth><Onboarding profile={profile} onSaved={setProfile} /></RequireAuth>} />
               <Route path="/create" element={<RequireAuth><CreateProject profile={profile} /></RequireAuth>} />
               <Route path="/projects" element={<RequireAuth><Projects /></RequireAuth>} />

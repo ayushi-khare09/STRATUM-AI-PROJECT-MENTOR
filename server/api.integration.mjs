@@ -927,7 +927,7 @@ test('password reset emails use Resend and complete against PostgreSQL',async()=
     assert.equal(payload.subject,'Reset your Stratum password')
     const token=payload.text.match(/token=([A-Za-z0-9_-]+)/)?.[1]
     assert.ok(token,'Resend payload should contain a reset token')
-    assert.ok(payload.html.includes(`href="http://localhost:5173/forgot-password?token=${token}"`),'reset link should use APP_BASE_URL and the existing frontend path')
+    assert.ok(payload.html.includes(`href="http://localhost:5173/reset-password?token=${token}"`),'reset link should use APP_BASE_URL and the existing frontend path')
 
     const reset=await call('/auth/reset-password',{method:'POST',body:{token,password:'NewSecurePass456'}})
     assert.equal(reset.status,200)
